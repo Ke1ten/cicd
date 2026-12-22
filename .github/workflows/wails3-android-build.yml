@@ -126,12 +126,10 @@ jobs:
           go install github.com/wailsapp/wails/v3/cmd/wails3@${{ inputs.wails_version }}
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
-      - name: Run Go unit tests
-        if: ${{ inputs.run_go_tests }}
-        run: go test -v ./...
-
       - name: Generate Wails bindings and build frontend
         run: |
+          mkdir -p "${{ inputs.frontend_dir }}/dist"
+          touch "${{ inputs.frontend_dir }}/dist/.gitkeep"
           wails3 generate bindings -ts -clean=true
           cd "${{ inputs.frontend_dir }}"
           if [ -f package-lock.json ]; then
@@ -140,6 +138,10 @@ jobs:
             npm install
           fi
           npm run build
+
+      - name: Run Go unit tests
+        if: ${{ inputs.run_go_tests }}
+        run: go test -v ./...
 
       - name: Generate Android Go overlay & compile libwails.so
         run: |
@@ -171,12 +173,14 @@ jobs:
           fi
 
       - name: Decode optional release keystore
-        if: ${{ inputs.build_type == 'release' && secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        if: ${{ inputs.build_type == 'release' }}
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
-          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          fi
 
       - name: Assemble Android APK via Gradle
         env:
