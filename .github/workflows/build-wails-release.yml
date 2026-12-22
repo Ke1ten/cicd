@@ -35,6 +35,10 @@ on:
         description: "Number of days to retain uploaded workflow artifacts"
         type: number
         default: 30
+      git_object_format:
+        description: "Git object hash algorithm of the caller repository (sha256 or sha1)"
+        type: string
+        default: "sha256"
     outputs:
       version:
         description: "Computed semantic version (X.Y.Z)"
@@ -50,6 +54,8 @@ jobs:
   build-windows:
     name: Build Windows (amd64)
     runs-on: windows-latest
+    env:
+      GIT_DEFAULT_HASH: ${{ inputs.git_object_format }}
     permissions:
       contents: write
     outputs:

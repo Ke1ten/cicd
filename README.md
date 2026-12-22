@@ -42,6 +42,7 @@ Runs on `windows-latest` and performs the full build and release pipeline:
 | `initial_version` | `string` | `0.1.0` | Starting version when no tags exist |
 | `create_release` | `boolean` | `true` | Push git tag and create GitHub Release |
 | `artifact_retention_days` | `number` | `30` | Artifact retention period in days |
+| `git_object_format` | `string` | `sha256` | Caller repository Git hash algorithm (`sha256` or `sha1`) |
 
 ## Outputs
 
