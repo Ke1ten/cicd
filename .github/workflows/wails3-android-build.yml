@@ -134,14 +134,14 @@ jobs:
 
       - name: Install Wails v3 CLI
         run: |
-          go install github.com/wailsapp/wails/v3/cmd/wails3@${{ inputs.wails_version }}
+          CGO_ENABLED=0 go install -tags purego github.com/wailsapp/wails/v3/cmd/wails3@${{ inputs.wails_version }}
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Generate Wails bindings and build frontend
         run: |
           mkdir -p "${{ inputs.frontend_dir }}/dist"
           touch "${{ inputs.frontend_dir }}/dist/.gitkeep"
-          wails3 generate bindings -ts -clean=true
+          CGO_ENABLED=0 wails3 generate bindings -f '-tags purego' -ts -clean=true
           cd "${{ inputs.frontend_dir }}"
           if [ -f package-lock.json ]; then
             npm ci
