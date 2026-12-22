@@ -1,0 +1,322 @@
+name: Build & Release Wails Desktop App
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: "Application binary and release package base name"
+        type: string
+        default: "ksaewh"
+      go_version_file:
+        description: "Path to go.mod used to resolve the Go toolchain version"
+        type: string
+        default: "go.mod"
+      node_version:
+        description: "Node.js major version for frontend compilation"
+        type: string
+        default: "22"
+      wails_version:
+        description: "Wails CLI v2 version tag to install (e.g. v2.17.4 or latest)"
+        type: string
+        default: "v2.17.4"
+      bump_type:
+        description: "Version increment strategy: auto, patch, minor, or major"
+        type: string
+        default: "auto"
+      initial_version:
+        description: "Starting semantic version if no vX.Y.Z git tag exists yet"
+        type: string
+        default: "0.1.0"
+      create_release:
+        description: "Push the auto-incremented git tag and publish a GitHub Release"
+        type: boolean
+        default: true
+      artifact_retention_days:
+        description: "Number of days to retain uploaded workflow artifacts"
+        type: number
+        default: 30
+    outputs:
+      version:
+        description: "Computed semantic version (X.Y.Z)"
+        value: ${{ jobs.build-windows.outputs.version }}
+      tag:
+        description: "Computed git tag (vX.Y.Z)"
+        value: ${{ jobs.build-windows.outputs.tag }}
+      artifact_name:
+        description: "Uploaded workflow artifact name"
+        value: ${{ jobs.build-windows.outputs.artifact_name }}
+
+jobs:
+  build-windows:
+    name: Build Windows (amd64)
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      artifact_name: ${{ steps.version.outputs.artifact_name }}
+
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next semantic version
+        id: version
+        shell: pwsh
+        env:
+          BUMP_TYPE: ${{ inputs.bump_type }}
+          INITIAL_VERSION: ${{ inputs.initial_version }}
+          APP_NAME: ${{ inputs.app_name }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          git fetch --tags --force | Out-Null
+          $tags = git tag -l "v[0-9]*.[0-9]*.[0-9]*" --sort=-v:refname
+          $latestTag = ($tags | Select-Object -First 1)
+
+          if ([string]::IsNullOrWhiteSpace($latestTag)) {
+              $nextVersion = $env:INITIAL_VERSION.TrimStart('v')
+              $prevTag = ""
+              Write-Host "No existing SemVer tags found. Starting at v$nextVersion"
+          } else {
+              $prevTag = $latestTag.Trim()
+              if ($prevTag -notmatch '^v(\d+)\.(\d+)\.(\d+)$') {
+                  throw "Latest tag '$prevTag' does not match vMAJOR.MINOR.PATCH"
+              }
+              $major = [int]$Matches[1]
+              $minor = [int]$Matches[2]
+              $patch = [int]$Matches[3]
+
+              $bump = $env:BUMP_TYPE.Trim().ToLowerInvariant()
+              if ($bump -eq "auto") {
+                  $messages = (git log "$prevTag..HEAD" --pretty=format:"%s`n%b") -join "`n"
+                  if ($messages -match 'BREAKING CHANGE' -or $messages -match '(?m)^[a-z]+(\([^)]+\))?!:') {
+                      $bump = "major"
+                  } elseif ($messages -match '(?m)^feat(\([^)]+\))?:') {
+                      $bump = "minor"
+                  } else {
+                      $bump = "patch"
+                  }
+              }
+
+              switch ($bump) {
+                  "major" { $major++; $minor = 0; $patch = 0 }
+                  "minor" { $minor++; $patch = 0 }
+                  "patch" { $patch++ }
+                  default { throw "Unsupported bump_type '$bump'. Expected auto, patch, minor, or major." }
+              }
+
+              $nextVersion = "$major.$minor.$patch"
+              Write-Host "Previous tag: $prevTag -> Bump: $bump -> Next version: v$nextVersion"
+          }
+
+          $nextTag = "v$nextVersion"
+          $shortSha = (git rev-parse --short HEAD).Trim()
+
+          if ($env:CREATE_RELEASE -eq "true") {
+              $artifactName = "$($env:APP_NAME)-$nextTag-windows-amd64"
+          } else {
+              $artifactName = "$($env:APP_NAME)-$nextTag-preview-$shortSha-windows-amd64"
+          }
+
+          "version=$nextVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$nextTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prev_tag=$prevTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "artifact_name=$artifactName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "short_sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ inputs.go_version_file }}
+          cache: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Run Go vet and unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          go vet ./...
+          go test -v ./...
+
+      - name: Install frontend dependencies and typecheck
+        shell: pwsh
+        working-directory: frontend
+        run: |
+          $ErrorActionPreference = "Stop"
+          npm ci
+          npm run build
+
+      - name: Install Wails CLI
+        shell: pwsh
+        env:
+          WAILS_VERSION: ${{ inputs.wails_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          go install "github.com/wailsapp/wails/v2/cmd/wails@$($env:WAILS_VERSION)"
+          $goBin = Join-Path (go env GOPATH) "bin"
+          $goBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Inject version into wails.json
+        shell: pwsh
+        env:
+          NEXT_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "wails.json") {
+              $cfg = Get-Content "wails.json" -Raw | ConvertFrom-Json
+              if (-not $cfg.info) {
+                  $cfg | Add-Member -NotePropertyName info -NotePropertyValue ([PSCustomObject]@{})
+              }
+              $cfg.info | Add-Member -NotePropertyName productVersion -NotePropertyValue $env:NEXT_VERSION -Force
+              $cfg | ConvertTo-Json -Depth 10 | Set-Content "wails.json" -Encoding utf8
+              Write-Host "Updated wails.json info.productVersion = $($env:NEXT_VERSION)"
+          }
+
+      - name: Build production Wails executable
+        shell: pwsh
+        env:
+          NEXT_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          wails build -clean -platform windows/amd64 -ldflags "-s -w -X main.AppVersion=$($env:NEXT_TAG)"
+
+      - name: Package release artifacts and checksums
+        shell: pwsh
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          NEXT_VERSION: ${{ steps.version.outputs.version }}
+          NEXT_TAG: ${{ steps.version.outputs.tag }}
+          ARTIFACT_NAME: ${{ steps.version.outputs.artifact_name }}
+          SHORT_SHA: ${{ steps.version.outputs.short_sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $builtExe = "build/bin/$($env:APP_NAME).exe"
+          if (-not (Test-Path $builtExe)) {
+              $fallback = Get-ChildItem -Path "build/bin" -Filter "*.exe" | Select-Object -First 1
+              if (-not $fallback) {
+                  throw "No .exe binary found in build/bin after wails build"
+              }
+              $builtExe = $fallback.FullName
+          }
+
+          $releaseRoot = "dist-release"
+          $bundleDir = Join-Path $releaseRoot $env:ARTIFACT_NAME
+          New-Item -ItemType Directory -Path $bundleDir -Force | Out-Null
+
+          Copy-Item -Path $builtExe -Destination (Join-Path $bundleDir "$($env:APP_NAME).exe")
+          if (Test-Path ".env.example") {
+              Copy-Item -Path ".env.example" -Destination (Join-Path $bundleDir ".env.example")
+          }
+          if (Test-Path "README.md") {
+              Copy-Item -Path "README.md" -Destination (Join-Path $bundleDir "README.md")
+          }
+
+          $buildTime = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          @(
+              "App: $($env:APP_NAME)"
+              "Version: $($env:NEXT_TAG)"
+              "Commit: $($env:GITHUB_SHA)"
+              "BuiltAt: $buildTime"
+              "Platform: windows/amd64"
+          ) | Set-Content -Path (Join-Path $bundleDir "VERSION.txt") -Encoding utf8
+
+          $zipPath = Join-Path $releaseRoot "$($env:ARTIFACT_NAME).zip"
+          $standaloneExe = Join-Path $releaseRoot "$($env:ARTIFACT_NAME).exe"
+
+          Compress-Archive -Path "$bundleDir\*" -DestinationPath $zipPath -Force
+          Copy-Item -Path $builtExe -Destination $standaloneExe
+
+          $checksumPath = Join-Path $releaseRoot "SHA256SUMS.txt"
+          $filesToHash = @($zipPath, $standaloneExe)
+          $lines = foreach ($f in $filesToHash) {
+              $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $(Split-Path -Leaf $f)"
+          }
+          $lines | Set-Content -Path $checksumPath -Encoding utf8
+          Get-Content $checksumPath
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.artifact_name }}
+          path: |
+            dist-release/*.zip
+            dist-release/*.exe
+            dist-release/SHA256SUMS.txt
+          retention-days: ${{ inputs.artifact_retention_days }}
+          if-no-files-found: error
+
+      - name: Push git tag and create GitHub Release
+        if: ${{ inputs.create_release }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT_TAG: ${{ steps.version.outputs.tag }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          ARTIFACT_NAME: ${{ steps.version.outputs.artifact_name }}
+          APP_NAME: ${{ inputs.app_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Restore wails.json working copy before tagging
+          git checkout -- wails.json 2>$null
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag -a "$($env:NEXT_TAG)" -m "Release $($env:APP_NAME) $($env:NEXT_TAG)"
+          git push origin "$($env:NEXT_TAG)"
+
+          $zipPath = "dist-release/$($env:ARTIFACT_NAME).zip"
+          $exePath = "dist-release/$($env:ARTIFACT_NAME).exe"
+          $sumPath = "dist-release/SHA256SUMS.txt"
+
+          $releaseArgs = @(
+              "release", "create", $env:NEXT_TAG,
+              $zipPath, $exePath, $sumPath,
+              "--title", "$($env:APP_NAME) $($env:NEXT_TAG)",
+              "--generate-notes"
+          )
+          if (-not [string]::IsNullOrWhiteSpace($env:PREV_TAG)) {
+              $releaseArgs += @("--notes-start-tag", $env:PREV_TAG)
+          }
+
+          gh @releaseArgs
+
+      - name: Write build summary
+        shell: pwsh
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          NEXT_TAG: ${{ steps.version.outputs.tag }}
+          ARTIFACT_NAME: ${{ steps.version.outputs.artifact_name }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
+        run: |
+          $checksums = (Get-Content "dist-release/SHA256SUMS.txt" -Raw).Trim()
+          $summary = @(
+            "## Build Summary - $($env:APP_NAME) $($env:NEXT_TAG)"
+            ""
+            "| Field | Value |"
+            "| --- | --- |"
+            "| Version | ``$($env:NEXT_TAG)`` |"
+            "| Artifact | ``$($env:ARTIFACT_NAME)`` |"
+            "| GitHub Release Created | ``$($env:CREATE_RELEASE)`` |"
+            "| Commit | ``$($env:GITHUB_SHA)`` |"
+            ""
+            "### SHA-256 Checksums"
+            '```text'
+            $checksums
+            '```'
+          )
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
