@@ -64,10 +64,15 @@ on:
         required: false
         default: 'frontend'
       run_go_tests:
-        description: 'Run go test ./... before building'
+        description: 'Run Go unit tests before building'
         type: boolean
         required: false
         default: true
+      go_test_packages:
+        description: 'Go package pattern for unit tests (avoids Linux GTK4 desktop deps on root main package)'
+        type: string
+        required: false
+        default: './internal/...'
       retention_days:
         description: 'Artifact retention in days'
         type: number
@@ -147,7 +152,7 @@ jobs:
 
       - name: Run Go unit tests
         if: ${{ inputs.run_go_tests }}
-        run: go test -v ./...
+        run: go test -v ${{ inputs.go_test_packages }}
 
       - name: Generate Android Go overlay & compile libwails.so
         run: |
