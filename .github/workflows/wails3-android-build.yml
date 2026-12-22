@@ -415,8 +415,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NEXT_TAG: ${{ steps.version.outputs.tag }}
           PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
           ARTIFACT_NAME: ${{ steps.version.outputs.artifact_name }}
           APP_NAME: ${{ inputs.app_name }}
+          ARCH: ${{ inputs.arch }}
+          BUILD_TYPE: ${{ inputs.build_type }}
         run: |
           set -euo pipefail
 
@@ -429,21 +432,96 @@ jobs:
           git tag -a "${NEXT_TAG}" -m "Release ${APP_NAME} ${NEXT_TAG}"
           git push origin "${NEXT_TAG}"
 
+          NOTES_FILE="dist-release/RELEASE_NOTES.md"
+          python3 - <<'PYEOF'
+          import os, re, subprocess
+
+          prev_tag = os.environ.get("PREV_TAG", "").strip()
+          next_tag = os.environ["NEXT_TAG"]
+          app_name = os.environ["APP_NAME"]
+          arch = os.environ["ARCH"]
+          build_type = os.environ["BUILD_TYPE"]
+          version_code = os.environ["VERSION_CODE"]
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+
+          rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+          cmd = ["git", "log", rev_range, "--no-merges", "--pretty=format:%h%x1f%s%x1f%b%x1e"]
+          if not prev_tag:
+              cmd.extend(["-n", "20"])
+          raw = subprocess.check_output(cmd, text=True, errors="replace")
+
+          features, fixes, others = [], [], []
+          for entry in raw.split("\x1e"):
+              entry = entry.strip()
+              if not entry:
+                  continue
+              parts = entry.split("\x1f")
+              sha = parts[0].strip()
+              subject = parts[1].strip() if len(parts) > 1 else ""
+              body = parts[2].strip() if len(parts) > 2 else ""
+              if not subject:
+                  continue
+
+              clean_subj = re.sub(r"^(feat|fix|chore|docs|refactor|perf|ci|build|style|test)(\([^)]+\))?!?:\s*", "", subject, flags=re.I)
+              item_lines = [f"- {clean_subj} (`{sha}`)"]
+              if body:
+                  for line in body.splitlines():
+                      s = line.strip()
+                      if not s or s.lower().startswith("co-authored-by:") or s.lower().startswith("signed-off-by:"):
+                          continue
+                      if s.startswith(("- ", "* ", "• ")):
+                          item_lines.append(f"  - {s[2:].strip()}")
+                      else:
+                          item_lines.append(f"  - {s}")
+              block = "\n".join(item_lines)
+
+              if re.match(r"^feat(\([^)]+\))?!?:", subject, flags=re.I):
+                  features.append(block)
+              elif re.match(r"^fix(\([^)]+\))?!?:", subject, flags=re.I):
+                  fixes.append(block)
+              else:
+                  others.append(block)
+
+          lines = [f"## What's Changed in {app_name} {next_tag}", ""]
+          if features:
+              lines.extend(["### Features", *features, ""])
+          if fixes:
+              lines.extend(["### Fixes", *fixes, ""])
+          if others:
+              lines.extend(["### Other Changes", *others, ""])
+          if not (features or fixes or others):
+              lines.extend(["- Maintenance release", ""])
+
+          lines.extend([
+              "### Build Info",
+              f"- **Version:** `{next_tag}` (versionCode `{version_code}`)",
+              f"- **Platform:** `android/{arch}` (`{build_type}`)",
+              "",
+          ])
+
+          sum_path = "dist-release/SHA256SUMS.txt"
+          if os.path.exists(sum_path):
+              checksums = open(sum_path, "r", encoding="utf-8").read().strip()
+              if checksums:
+                  lines.extend(["### SHA-256 Checksums", "```text", checksums, "```", ""])
+
+          if prev_tag and repo:
+              lines.append(f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{next_tag}")
+
+          with open("dist-release/RELEASE_NOTES.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines).strip() + "\n")
+          PYEOF
+
+          cat "$NOTES_FILE"
+
           APK_PATH="dist-release/${ARTIFACT_NAME}.apk"
           ZIP_PATH="dist-release/${ARTIFACT_NAME}.zip"
           SUM_PATH="dist-release/SHA256SUMS.txt"
 
-          RELEASE_ARGS=(
-            release create "${NEXT_TAG}"
-            "${APK_PATH}" "${ZIP_PATH}" "${SUM_PATH}"
-            --title "${APP_NAME} ${NEXT_TAG}"
-            --generate-notes
-          )
-          if [ -n "$PREV_TAG" ]; then
-            RELEASE_ARGS+=(--notes-start-tag "${PREV_TAG}")
-          fi
-
-          gh "${RELEASE_ARGS[@]}"
+          gh release create "${NEXT_TAG}" \
+            "${APK_PATH}" "${ZIP_PATH}" "${SUM_PATH}" \
+            --title "${APP_NAME} ${NEXT_TAG}" \
+            --notes-file "${NOTES_FILE}"
 
       - name: Write build summary
         env:
