@@ -114,12 +114,15 @@ jobs:
 
       - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
-        with:
-          packages: |
-            platform-tools
-            platforms;android-${{ inputs.android_api }}
-            build-tools;${{ inputs.build_tools_version }}
-            ndk;${{ inputs.ndk_version }}
+
+      - name: Install Android SDK platform, build-tools & NDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-${{ inputs.android_api }}" \
+            "build-tools;${{ inputs.build_tools_version }}" \
+            "ndk;${{ inputs.ndk_version }}"
 
       - name: Install Wails v3 CLI
         run: |
@@ -188,6 +191,7 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           cd build/android
           sed -i 's/\r$//' ./gradlew
           chmod +x ./gradlew
