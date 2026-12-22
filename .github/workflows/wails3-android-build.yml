@@ -1,0 +1,203 @@
+name: Reusable Wails v3 Android Build
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: 'Application name for the output APK artifact'
+        type: string
+        required: false
+        default: 'app'
+      go_version:
+        description: 'Go version to install'
+        type: string
+        required: false
+        default: '1.26'
+      node_version:
+        description: 'Node.js version for frontend build'
+        type: string
+        required: false
+        default: '22'
+      java_version:
+        description: 'JDK version for Gradle / AGP'
+        type: string
+        required: false
+        default: '21'
+      wails_version:
+        description: 'Wails v3 CLI version'
+        type: string
+        required: false
+        default: 'v3.1.0'
+      android_api:
+        description: 'Android SDK compile platform API level'
+        type: string
+        required: false
+        default: '36'
+      build_tools_version:
+        description: 'Android SDK build-tools version'
+        type: string
+        required: false
+        default: '36.0.0'
+      ndk_version:
+        description: 'Android NDK version for Go c-shared compilation'
+        type: string
+        required: false
+        default: '26.3.11579264'
+      min_sdk:
+        description: 'Android minSdk used for NDK clang target'
+        type: string
+        required: false
+        default: '21'
+      arch:
+        description: 'Target ABI: arm64 (real devices) or fat (arm64 + x86_64)'
+        type: string
+        required: false
+        default: 'arm64'
+      build_type:
+        description: 'Gradle build variant: debug or release'
+        type: string
+        required: false
+        default: 'debug'
+      frontend_dir:
+        description: 'Relative path to frontend directory'
+        type: string
+        required: false
+        default: 'frontend'
+      run_go_tests:
+        description: 'Run go test ./... before building'
+        type: boolean
+        required: false
+        default: true
+      retention_days:
+        description: 'Artifact retention in days'
+        type: number
+        required: false
+        default: 14
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        description: 'Optional base64-encoded release keystore'
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        description: 'Optional release keystore password'
+        required: false
+      ANDROID_KEY_ALIAS:
+        description: 'Optional release key alias'
+        required: false
+      ANDROID_KEY_PASSWORD:
+        description: 'Optional release key password'
+        required: false
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go_version }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: 'npm'
+          cache-dependency-path: ${{ inputs.frontend_dir }}/package-lock.json
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ inputs.java_version }}
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            platforms;android-${{ inputs.android_api }}
+            build-tools;${{ inputs.build_tools_version }}
+            ndk;${{ inputs.ndk_version }}
+
+      - name: Install Wails v3 CLI
+        run: |
+          go install github.com/wailsapp/wails/v3/cmd/wails3@${{ inputs.wails_version }}
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run Go unit tests
+        if: ${{ inputs.run_go_tests }}
+        run: go test -v ./...
+
+      - name: Generate Wails bindings and build frontend
+        run: |
+          wails3 generate bindings -ts -clean=true
+          cd "${{ inputs.frontend_dir }}"
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+          npm run build
+
+      - name: Generate Android Go overlay & compile libwails.so
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          ANDROID_NDK_HOME="$SDK_DIR/ndk/${{ inputs.ndk_version }}"
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+
+          wails3 android overlay:gen -out build/android/overlay.json -config build/config.yml
+
+          compile_arch() {
+            local GO_ARCH="$1"
+            local CLANG_PREFIX="$2"
+            local JNI_DIR="$3"
+            echo "Compiling libwails.so for $JNI_DIR (GOARCH=$GO_ARCH)..."
+            mkdir -p "build/android/app/src/main/jniLibs/$JNI_DIR"
+            CC="$TOOLCHAIN/bin/${CLANG_PREFIX}${{ inputs.min_sdk }}-clang" \
+            CXX="$TOOLCHAIN/bin/${CLANG_PREFIX}${{ inputs.min_sdk }}-clang++" \
+            CGO_ENABLED=1 \
+            GOOS=android \
+            GOARCH="$GO_ARCH" \
+            go build -buildmode=c-shared -overlay build/android/overlay.json \
+              -tags production,android -trimpath -buildvcs=false -ldflags="-w -s" \
+              -o "build/android/app/src/main/jniLibs/$JNI_DIR/libwails.so" .
+          }
+
+          compile_arch "arm64" "aarch64-linux-android" "arm64-v8a"
+          if [ "${{ inputs.arch }}" = "fat" ]; then
+            compile_arch "amd64" "x86_64-linux-android" "x86_64"
+          fi
+
+      - name: Decode optional release keystore
+        if: ${{ inputs.build_type == 'release' && secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+
+      - name: Assemble Android APK via Gradle
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd build/android
+          sed -i 's/\r$//' ./gradlew
+          chmod +x ./gradlew
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            ./gradlew assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/${{ inputs.app_name }}-android-release.apk"
+          else
+            ./gradlew assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/${{ inputs.app_name }}-android-debug.apk"
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.app_name }}-android-${{ inputs.build_type }}-apk
+          path: ${{ runner.temp }}/${{ inputs.app_name }}-android-${{ inputs.build_type }}.apk
+          retention-days: ${{ inputs.retention_days }}

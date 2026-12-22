@@ -1,12 +1,12 @@
 # cicd — Reusable GitHub Actions Workflows for Wails Apps
 
-A standalone CI/CD repository containing reusable GitHub Actions workflows (`workflow_call`) for testing, versioning, packaging, and releasing **Go + Wails v2 + React** desktop applications (built for `Ke1ten/ksaewh`).
+A standalone CI/CD repository containing reusable GitHub Actions workflows (`workflow_call`) for testing, versioning, packaging, and releasing **Go + Wails** desktop and Android applications.
 
 ## Available Workflows
 
 ### `.github/workflows/build-wails-release.yml`
 
-Runs on `windows-latest` and performs the full build and release pipeline:
+Runs on `windows-latest` and performs the full build and release pipeline for **Go + Wails v2 + React** desktop applications (built for `Ke1ten/ksaewh`):
 
 1. **Automatic Semantic Versioning (`vX.Y.Z`)**
    - Reads the latest `v*.*.*` git tag from the caller repository (starts at `v0.1.0` if no tag exists yet).
@@ -30,7 +30,7 @@ Runs on `windows-latest` and performs the full build and release pipeline:
    - Pushes annotated git tag `vX.Y.Z` back to the caller repository.
    - Publishes a **GitHub Release** with auto-generated changelog notes and all packaged files attached.
 
-## Inputs
+#### Inputs (`build-wails-release.yml`)
 
 | Input | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -44,7 +44,7 @@ Runs on `windows-latest` and performs the full build and release pipeline:
 | `artifact_retention_days` | `number` | `30` | Artifact retention period in days |
 | `git_object_format` | `string` | `sha256` | Caller repository Git hash algorithm (`sha256` or `sha1`) |
 
-## Outputs
+#### Outputs (`build-wails-release.yml`)
 
 | Output | Description |
 | --- | --- |
@@ -52,49 +52,69 @@ Runs on `windows-latest` and performs the full build and release pipeline:
 | `tag` | Computed git tag (`vX.Y.Z`) |
 | `artifact_name` | Name of the uploaded workflow artifact |
 
-## Caller Example (`ksaewh/.github/workflows/release.yml`)
+---
+
+### `.github/workflows/wails3-android-build.yml`
+
+Runs on `ubuntu-latest` and builds Android APKs for **Go + Wails v3** mobile applications (built for `Ke1ten/skiapp`):
+
+1. Sets up Go, Node.js, JDK 21, Android SDK (`platforms;android-36`, `build-tools;36.0.0`), Android NDK (`26.3.11579264`), and `wails3`.
+2. Runs Go unit tests (`go test -v ./...`), generates Wails v3 TypeScript bindings, and builds the frontend bundle.
+3. Generates the Android Go build overlay and cross-compiles `libwails.so` (`arm64-v8a`, or both `arm64-v8a` + `x86_64` when `arch: fat`).
+4. Assembles a `debug` or `release` APK via Gradle (with optional keystore signing secrets) and uploads `<app_name>-android-<build_type>-apk` as a workflow artifact.
+
+#### Inputs (`wails3-android-build.yml`)
+
+| Input | Type | Default | Description |
+| --- | --- | --- | --- |
+| `app_name` | `string` | `app` | Application name for the output APK artifact |
+| `go_version` | `string` | `1.26` | Go version |
+| `node_version` | `string` | `22` | Node.js major version |
+| `java_version` | `string` | `21` | JDK version for Gradle / AGP |
+| `wails_version` | `string` | `v3.1.0` | Wails v3 CLI version |
+| `android_api` | `string` | `36` | Android SDK compile platform API level |
+| `build_tools_version` | `string` | `36.0.0` | Android SDK build-tools version |
+| `ndk_version` | `string` | `26.3.11579264` | Android NDK version |
+| `min_sdk` | `string` | `21` | Android minSdk for NDK clang target |
+| `arch` | `string` | `arm64` | `arm64` (real devices) or `fat` (`arm64` + `x86_64`) |
+| `build_type` | `string` | `debug` | Gradle build variant (`debug` or `release`) |
+| `frontend_dir` | `string` | `frontend` | Relative path to frontend directory |
+| `run_go_tests` | `boolean` | `true` | Run `go test -v ./...` before building |
+| `retention_days` | `number` | `14` | Artifact retention period in days |
+
+#### Caller Example (`skiapp/.github/workflows/android.yml`)
 
 ```yaml
-name: Build & Release
+name: Build Android APK
 
 on:
   push:
-    branches: [main]
+    branches: [ main ]
   pull_request:
-    branches: [main]
+    branches: [ main ]
   workflow_dispatch:
     inputs:
-      bump_type:
-        description: "Version bump type"
+      build_type:
+        description: 'APK build variant'
         type: choice
-        default: "auto"
-        options: [auto, patch, minor, major]
-
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+        options: [debug, release]
+        default: debug
+      arch:
+        description: 'Target architecture'
+        type: choice
+        options: [arm64, fat]
+        default: arm64
 
 jobs:
-  build-and-release:
-    uses: Ke1ten/cicd/.github/workflows/build-wails-release.yml@main
+  android:
+    uses: Ke1ten/cicd/.github/workflows/wails3-android-build.yml@main
     with:
-      app_name: ksaewh
-      bump_type: ${{ inputs.bump_type || 'auto' }}
-      create_release: ${{ github.event_name != 'pull_request' }}
-    permissions:
-      contents: write
+      app_name: skiapp
+      arch: ${{ inputs.arch || 'arm64' }}
+      build_type: ${{ inputs.build_type || 'debug' }}
+    secrets: inherit
 ```
 
 ## Setup on GitHub
 
-> **Important (Personal GitHub Accounts):** GitHub Actions only allows cross-repository reusable workflows from a **Public** repository under a personal account (private cross-repo reusable workflows require a GitHub Organization). Because this repository contains no secrets, create `Ke1ten/cicd` as a **Public** repository.
-
-1. Create a new empty **Public** repository named `cicd` under `Ke1ten` on GitHub (`git@github.com:Ke1ten/cicd.git`).
-2. Push this local `cicd` repository to GitHub:
-   ```powershell
-   cd cicd
-   git remote add origin git@github.com:Ke1ten/cicd.git
-   git push -u origin main
-   ```
-3. In `Ke1ten/ksaewh`, ensure **Settings → Actions → General → Workflow permissions** has **Read and write permissions** enabled (already requested via `permissions: contents: write` in the workflow).
-4. Push a commit to `Ke1ten/ksaewh` `main` (or trigger **Actions → Build & Release → Run workflow**) to produce your first versioned release `v0.1.0`.
+> **Important (Personal GitHub Accounts):** GitHub Actions only allows cross-repository reusable workflows from a **Public** repository under a personal account (private cross-repo reusable workflows require a GitHub Organization). Because this repository contains no secrets, keep `Ke1ten/cicd` as a **Public** repository.
