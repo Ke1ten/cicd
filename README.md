@@ -56,18 +56,26 @@ Runs on `windows-latest` and performs the full build and release pipeline for **
 
 ### `.github/workflows/wails3-android-build.yml`
 
-Runs on `ubuntu-latest` and builds Android APKs for **Go + Wails v3** mobile applications (built for `Ke1ten/skiapp`):
+Runs on `ubuntu-latest` and performs the full build, packaging, and release pipeline for **Go + Wails v3** Android applications (built for `Ke1ten/skiapp`):
 
-1. Sets up Go, Node.js, JDK 21, Android SDK (`platforms;android-36`, `build-tools;36.0.0`), Android NDK (`26.3.11579264`), and `wails3`.
-2. Runs Go unit tests (`go test -v ./...`), generates Wails v3 TypeScript bindings, and builds the frontend bundle.
-3. Generates the Android Go build overlay and cross-compiles `libwails.so` (`arm64-v8a`, or both `arm64-v8a` + `x86_64` when `arch: fat`).
-4. Assembles a `debug` or `release` APK via Gradle (with optional keystore signing secrets) and uploads `<app_name>-android-<build_type>-apk` as a workflow artifact.
+1. **Automatic Semantic Versioning (`vX.Y.Z`) & Android `versionCode`**
+   - Reads the latest `v*.*.*` git tag from the caller repository (starts at `v0.1.0` if no tag exists yet).
+   - Auto-bumps `major` / `minor` / `patch` from conventional commits (or explicit `bump_type`).
+   - Computes monotonic Android `versionCode` (`major*10000 + minor*100 + patch`) and injects both `versionCode` and `versionName` into `build/android/app/build.gradle` and `build/config.yml`.
+2. **Quality Gates & Wails v3 Build**
+   - Installs `wails3` (`purego`, no GTK4 headers required), generates TypeScript bindings, builds frontend (`npm ci && npm run build`), and runs `go test -v ./internal/...`.
+   - Generates the Android Go overlay, cross-compiles `libwails.so` (`arm64-v8a`, or `arm64-v8a` + `x86_64` when `arch: fat`), and assembles the APK via Gradle.
+3. **Release Packaging & Artifacts**
+   - Packages `<app_name>-vX.Y.Z-android-<arch>.apk`, `<app_name>-vX.Y.Z-android-<arch>.zip` (with `README.md` and `VERSION.txt`), and `SHA256SUMS.txt`.
+   - Uploads all release files as a **GitHub Actions Workflow Artifact** (retained for `artifact_retention_days`, default 30 days).
+4. **Tagging & GitHub Release** *(when `create_release: true`)*
+   - Pushes annotated git tag `vX.Y.Z` to the caller repository and publishes a **GitHub Release** with auto-generated release notes and attached `.apk`, `.zip`, and `SHA256SUMS.txt`.
 
 #### Inputs (`wails3-android-build.yml`)
 
 | Input | Type | Default | Description |
 | --- | --- | --- | --- |
-| `app_name` | `string` | `app` | Application name for the output APK artifact |
+| `app_name` | `string` | `app` | Application name for the output APK and release package |
 | `go_version` | `string` | `1.26` | Go version |
 | `node_version` | `string` | `22` | Node.js major version |
 | `java_version` | `string` | `21` | JDK version for Gradle / AGP |
@@ -79,39 +87,58 @@ Runs on `ubuntu-latest` and builds Android APKs for **Go + Wails v3** mobile app
 | `arch` | `string` | `arm64` | `arm64` (real devices) or `fat` (`arm64` + `x86_64`) |
 | `build_type` | `string` | `debug` | Gradle build variant (`debug` or `release`) |
 | `frontend_dir` | `string` | `frontend` | Relative path to frontend directory |
-| `run_go_tests` | `boolean` | `true` | Run `go test -v ./...` before building |
-| `retention_days` | `number` | `14` | Artifact retention period in days |
+| `run_go_tests` | `boolean` | `true` | Run Go unit tests before building |
+| `go_test_packages` | `string` | `./internal/...` | Go package pattern for unit tests |
+| `bump_type` | `string` | `auto` | `auto`, `patch`, `minor`, or `major` |
+| `initial_version` | `string` | `0.1.0` | Starting version when no tags exist |
+| `create_release` | `boolean` | `true` | Push git tag and create GitHub Release |
+| `artifact_retention_days` | `number` | `30` | Artifact retention period in days |
+
+#### Outputs (`wails3-android-build.yml`)
+
+| Output | Description |
+| --- | --- |
+| `version` | Computed SemVer version (`X.Y.Z`) |
+| `tag` | Computed git tag (`vX.Y.Z`) |
+| `artifact_name` | Name of the uploaded workflow artifact |
 
 #### Caller Example (`skiapp/.github/workflows/android.yml`)
 
 ```yaml
-name: Build Android APK
+name: Build & Release Android APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
+    paths-ignore: ["README.md", "docs/**"]
   pull_request:
-    branches: [ main ]
+    branches: [main]
   workflow_dispatch:
     inputs:
-      build_type:
-        description: 'APK build variant'
+      bump_type:
+        description: "Semantic version bump type"
         type: choice
-        options: [debug, release]
-        default: debug
-      arch:
-        description: 'Target architecture'
-        type: choice
-        options: [arm64, fat]
-        default: arm64
+        default: "auto"
+        options: [auto, patch, minor, major]
+      create_release:
+        description: "Push git tag and publish GitHub Release"
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  android:
+  build-and-release:
     uses: Ke1ten/cicd/.github/workflows/wails3-android-build.yml@main
     with:
       app_name: skiapp
-      arch: ${{ inputs.arch || 'arm64' }}
-      build_type: ${{ inputs.build_type || 'debug' }}
+      bump_type: ${{ inputs.bump_type || 'auto' }}
+      initial_version: "0.1.0"
+      create_release: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release || github.event_name == 'push' }}
+    permissions:
+      contents: write
     secrets: inherit
 ```
 
