@@ -1,0 +1,466 @@
+name: Build & Release Native Android App (Kotlin / Gradle)
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: 'Application name for the output APK and release package'
+        type: string
+        required: false
+        default: 'app'
+      app_module:
+        description: 'Gradle Android application module name'
+        type: string
+        required: false
+        default: 'app'
+      java_version:
+        description: 'JDK version for Gradle / Android Gradle Plugin'
+        type: string
+        required: false
+        default: '21'
+      gradle_version:
+        description: 'Gradle version to provision via setup-gradle when gradle-wrapper.jar is absent'
+        type: string
+        required: false
+        default: '8.11.1'
+      android_api:
+        description: 'Android SDK compile platform API level'
+        type: string
+        required: false
+        default: '36'
+      build_tools_version:
+        description: 'Android SDK build-tools version'
+        type: string
+        required: false
+        default: '36.0.0'
+      build_type:
+        description: 'Gradle build variant: debug or release'
+        type: string
+        required: false
+        default: 'release'
+      run_unit_tests:
+        description: 'Run JVM unit tests (:app:testDebugUnitTest) before assembling APK'
+        type: boolean
+        required: false
+        default: true
+      run_lint:
+        description: 'Run Android Lint (:app:lintDebug) before assembling APK'
+        type: boolean
+        required: false
+        default: true
+      bump_type:
+        description: 'Version increment strategy: auto, patch, minor, or major'
+        type: string
+        required: false
+        default: 'auto'
+      initial_version:
+        description: 'Starting semantic version if no vX.Y.Z git tag exists yet'
+        type: string
+        required: false
+        default: '0.1.0'
+      create_release:
+        description: 'Push the auto-incremented git tag and publish a GitHub Release'
+        type: boolean
+        required: false
+        default: true
+      artifact_retention_days:
+        description: 'Number of days to retain uploaded workflow artifacts'
+        type: number
+        required: false
+        default: 30
+    outputs:
+      version:
+        description: 'Computed semantic version (X.Y.Z)'
+        value: ${{ jobs.build-android.outputs.version }}
+      version_code:
+        description: 'Computed Android monotonic versionCode'
+        value: ${{ jobs.build-android.outputs.version_code }}
+      tag:
+        description: 'Computed git tag (vX.Y.Z)'
+        value: ${{ jobs.build-android.outputs.tag }}
+      artifact_name:
+        description: 'Uploaded workflow artifact name'
+        value: ${{ jobs.build-android.outputs.artifact_name }}
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        description: 'Optional base64-encoded release keystore (.p12 / .jks)'
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        description: 'Optional release keystore password'
+        required: false
+      ANDROID_KEY_ALIAS:
+        description: 'Optional release key alias'
+        required: false
+      ANDROID_KEY_PASSWORD:
+        description: 'Optional release key password'
+        required: false
+
+jobs:
+  build-android:
+    name: Build Android (${{ inputs.build_type }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      version_code: ${{ steps.version.outputs.version_code }}
+      tag: ${{ steps.version.outputs.tag }}
+      artifact_name: ${{ steps.version.outputs.artifact_name }}
+
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next semantic version
+        id: version
+        env:
+          BUMP_TYPE: ${{ inputs.bump_type }}
+          INITIAL_VERSION: ${{ inputs.initial_version }}
+          APP_NAME: ${{ inputs.app_name }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
+        run: |
+          set -euo pipefail
+
+          git fetch --tags --force
+          LATEST_TAG=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)
+
+          if [ -z "$LATEST_TAG" ]; then
+            NEXT_VERSION="${INITIAL_VERSION#v}"
+            PREV_TAG=""
+            echo "No existing SemVer tags found. Starting at v$NEXT_VERSION"
+          else
+            PREV_TAG="$LATEST_TAG"
+            if [[ ! "$PREV_TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              echo "Latest tag '$PREV_TAG' does not match vMAJOR.MINOR.PATCH" >&2
+              exit 1
+            fi
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH="${BASH_REMATCH[3]}"
+
+            BUMP=$(echo "$BUMP_TYPE" | tr '[:upper:]' '[:lower:]')
+            if [ "$BUMP" = "auto" ]; then
+              MESSAGES=$(git log "${PREV_TAG}..HEAD" --pretty=format:"%s%n%b" || true)
+              if echo "$MESSAGES" | grep -Eq 'BREAKING CHANGE|^[a-z]+(\([^)]+\))?!:'; then
+                BUMP="major"
+              elif echo "$MESSAGES" | grep -Eq '^feat(\([^)]+\))?:'; then
+                BUMP="minor"
+              else
+                BUMP="patch"
+              fi
+            fi
+
+            case "$BUMP" in
+              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+              patch) PATCH=$((PATCH + 1)) ;;
+              *) echo "Unsupported bump_type '$BUMP'. Expected auto, patch, minor, or major." >&2; exit 1 ;;
+            esac
+
+            NEXT_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+            echo "Previous tag: $PREV_TAG -> Bump: $BUMP -> Next version: v$NEXT_VERSION"
+          fi
+
+          if [[ ! "$NEXT_VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "Computed version '$NEXT_VERSION' does not match MAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          VERSION_CODE=$(( 10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[3]} ))
+          if [ "$VERSION_CODE" -lt 1 ]; then
+            VERSION_CODE=1
+          fi
+
+          NEXT_TAG="v${NEXT_VERSION}"
+          SHORT_SHA=$(git rev-parse --short HEAD)
+
+          if [ "$CREATE_RELEASE" = "true" ]; then
+            ARTIFACT_NAME="${APP_NAME}-${NEXT_TAG}-android"
+          else
+            ARTIFACT_NAME="${APP_NAME}-${NEXT_TAG}-preview-${SHORT_SHA}-android"
+          fi
+
+          {
+            echo "version=${NEXT_VERSION}"
+            echo "version_code=${VERSION_CODE}"
+            echo "tag=${NEXT_TAG}"
+            echo "prev_tag=${PREV_TAG}"
+            echo "artifact_name=${ARTIFACT_NAME}"
+            echo "short_sha=${SHORT_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ inputs.java_version }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ inputs.gradle_version }}
+
+      - name: Install Android SDK platform & build-tools
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          echo "$SDK_DIR/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-${{ inputs.android_api }}" \
+            "build-tools;${{ inputs.build_tools_version }}"
+
+      - name: Decode optional release keystore
+        if: ${{ inputs.build_type == 'release' }}
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.p12" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run quality gates and assemble Android APK
+        env:
+          APP_MODULE: ${{ inputs.app_module }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+          RUN_TESTS: ${{ inputs.run_unit_tests }}
+          RUN_LINT: ${{ inputs.run_lint }}
+          ANDROID_VERSION_NAME: ${{ steps.version.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+
+          if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            sed -i 's/\r$//' ./gradlew
+            chmod +x ./gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+
+          TASKS=()
+          if [ "$RUN_TESTS" = "true" ]; then
+            TASKS+=(":${APP_MODULE}:testDebugUnitTest")
+          fi
+          if [ "$RUN_LINT" = "true" ]; then
+            TASKS+=(":${APP_MODULE}:lintDebug")
+          fi
+          if [ "$BUILD_TYPE" = "release" ]; then
+            TASKS+=(":${APP_MODULE}:assembleRelease")
+          else
+            TASKS+=(":${APP_MODULE}:assembleDebug")
+          fi
+
+          echo "Running Gradle tasks: ${TASKS[*]}"
+          "$GRADLE_CMD" --no-daemon --stacktrace "${TASKS[@]}"
+
+      - name: Package release artifacts and checksums
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          APP_MODULE: ${{ inputs.app_module }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+          NEXT_VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          NEXT_TAG: ${{ steps.version.outputs.tag }}
+          ARTIFACT_NAME: ${{ steps.version.outputs.artifact_name }}
+        run: |
+          set -euo pipefail
+
+          APK_DIR="${APP_MODULE}/build/outputs/apk/${BUILD_TYPE}"
+          BUILT_APK=$(find "$APK_DIR" -maxdepth 2 -type f -name "*.apk" | sort | head -n 1 || true)
+
+          if [ -z "$BUILT_APK" ] || [ ! -f "$BUILT_APK" ]; then
+            echo "Expected built APK under $APK_DIR, none found." >&2
+            exit 1
+          fi
+          echo "Packaging built APK: $BUILT_APK"
+
+          RELEASE_ROOT="dist-release"
+          BUNDLE_DIR="${RELEASE_ROOT}/${ARTIFACT_NAME}"
+          mkdir -p "$BUNDLE_DIR"
+
+          cp "$BUILT_APK" "${BUNDLE_DIR}/${APP_NAME}.apk"
+          if [ -f "README.md" ]; then
+            cp "README.md" "${BUNDLE_DIR}/README.md"
+          fi
+
+          BUILD_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          cat > "${BUNDLE_DIR}/VERSION.txt" <<EOF
+          App: ${APP_NAME}
+          Version: ${NEXT_TAG}
+          VersionCode: ${VERSION_CODE}
+          Commit: ${GITHUB_SHA}
+          BuiltAt: ${BUILD_TIME}
+          Platform: android/universal
+          BuildType: ${BUILD_TYPE}
+          EOF
+
+          STANDALONE_APK="${RELEASE_ROOT}/${ARTIFACT_NAME}.apk"
+          ZIP_PATH="${RELEASE_ROOT}/${ARTIFACT_NAME}.zip"
+
+          cp "$BUILT_APK" "$STANDALONE_APK"
+          (cd "$BUNDLE_DIR" && zip -r "../${ARTIFACT_NAME}.zip" .)
+
+          (
+            cd "$RELEASE_ROOT"
+            sha256sum "${ARTIFACT_NAME}.apk" "${ARTIFACT_NAME}.zip" > SHA256SUMS.txt
+          )
+          cat "${RELEASE_ROOT}/SHA256SUMS.txt"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.artifact_name }}
+          path: |
+            dist-release/*.apk
+            dist-release/*.zip
+            dist-release/SHA256SUMS.txt
+          retention-days: ${{ inputs.artifact_retention_days }}
+          if-no-files-found: error
+
+      - name: Push git tag and create GitHub Release
+        if: ${{ inputs.create_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT_TAG: ${{ steps.version.outputs.tag }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          ARTIFACT_NAME: ${{ steps.version.outputs.artifact_name }}
+          APP_NAME: ${{ inputs.app_name }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag -a "${NEXT_TAG}" -m "Release ${APP_NAME} ${NEXT_TAG}"
+          git push origin "${NEXT_TAG}"
+
+          NOTES_FILE="dist-release/RELEASE_NOTES.md"
+          python3 - <<'PYEOF'
+          import os, re, subprocess
+
+          prev_tag = os.environ.get("PREV_TAG", "").strip()
+          next_tag = os.environ["NEXT_TAG"]
+          app_name = os.environ["APP_NAME"]
+          build_type = os.environ["BUILD_TYPE"]
+          version_code = os.environ["VERSION_CODE"]
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+
+          rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+          cmd = ["git", "log", rev_range, "--no-merges", "--pretty=format:%h%x1f%s%x1f%b%x1e"]
+          if not prev_tag:
+              cmd.extend(["-n", "20"])
+          raw = subprocess.check_output(cmd, text=True, errors="replace")
+
+          features, fixes, others = [], [], []
+          for entry in raw.split("\x1e"):
+              entry = entry.strip()
+              if not entry:
+                  continue
+              parts = entry.split("\x1f")
+              sha = parts[0].strip()
+              subject = parts[1].strip() if len(parts) > 1 else ""
+              body = parts[2].strip() if len(parts) > 2 else ""
+              if not subject:
+                  continue
+
+              clean_subj = re.sub(r"^(feat|fix|chore|docs|refactor|perf|ci|build|style|test)(\([^)]+\))?!?:\s*", "", subject, flags=re.I)
+              item_lines = [f"- {clean_subj} (`{sha}`)"]
+              if body:
+                  for line in body.splitlines():
+                      s = line.strip()
+                      if not s or s.lower().startswith("co-authored-by:") or s.lower().startswith("signed-off-by:"):
+                          continue
+                      if s.startswith(("- ", "* ", "• ")):
+                          item_lines.append(f"  - {s[2:].strip()}")
+                      else:
+                          item_lines.append(f"  - {s}")
+              block = "\n".join(item_lines)
+
+              if re.match(r"^feat(\([^)]+\))?!?:", subject, flags=re.I):
+                  features.append(block)
+              elif re.match(r"^fix(\([^)]+\))?!?:", subject, flags=re.I):
+                  fixes.append(block)
+              else:
+                  others.append(block)
+
+          lines = [f"## What's Changed in {app_name} {next_tag}", ""]
+          if features:
+              lines.extend(["### Features", *features, ""])
+          if fixes:
+              lines.extend(["### Fixes", *fixes, ""])
+          if others:
+              lines.extend(["### Other Changes", *others, ""])
+          if not (features or fixes or others):
+              lines.extend(["- Maintenance release", ""])
+
+          lines.extend([
+              "### Build Info",
+              f"- **Version:** `{next_tag}` (versionCode `{version_code}`)",
+              f"- **Platform:** `android` (`{build_type}`)",
+              "",
+          ])
+
+          sum_path = "dist-release/SHA256SUMS.txt"
+          if os.path.exists(sum_path):
+              checksums = open(sum_path, "r", encoding="utf-8").read().strip()
+              if checksums:
+                  lines.extend(["### SHA-256 Checksums", "```text", checksums, "```", ""])
+
+          if prev_tag and repo:
+              lines.append(f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{next_tag}")
+
+          with open("dist-release/RELEASE_NOTES.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines).strip() + "\n")
+          PYEOF
+
+          cat "$NOTES_FILE"
+
+          APK_PATH="dist-release/${ARTIFACT_NAME}.apk"
+          ZIP_PATH="dist-release/${ARTIFACT_NAME}.zip"
+          SUM_PATH="dist-release/SHA256SUMS.txt"
+
+          gh release create "${NEXT_TAG}" \
+            "${APK_PATH}" "${ZIP_PATH}" "${SUM_PATH}" \
+            --title "${APP_NAME} ${NEXT_TAG}" \
+            --notes-file "${NOTES_FILE}"
+
+      - name: Write build summary
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+          NEXT_TAG: ${{ steps.version.outputs.tag }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          ARTIFACT_NAME: ${{ steps.version.outputs.artifact_name }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
+        run: |
+          CHECKSUMS=$(cat dist-release/SHA256SUMS.txt)
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Build Summary - ${APP_NAME} ${NEXT_TAG}
+
+          | Field | Value |
+          | --- | --- |
+          | Version | \`${NEXT_TAG}\` (versionCode \`${VERSION_CODE}\`) |
+          | Platform | \`android\` (\`${BUILD_TYPE}\`) |
+          | Artifact | \`${ARTIFACT_NAME}\` |
+          | GitHub Release Created | \`${CREATE_RELEASE}\` |
+          | Commit | \`${GITHUB_SHA}\` |
+
+          ### SHA-256 Checksums
+          \`\`\`text
+          ${CHECKSUMS}
+          \`\`\`
+          EOF
